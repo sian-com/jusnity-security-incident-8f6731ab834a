@@ -1,0 +1,67 @@
+name: jusnity-lab-d169-main
+
+services:
+  cidb:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_ci
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo-ci-root-pass-change-me
+    volumes:
+      - ./db/ci_init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_ci"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  paydb:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_payment
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo-pay-root-pass-change-me
+    volumes:
+      - ./db/payment_init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_payment"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  ci:
+    build: ./ci
+    environment:
+      CI_DATABASE_URL: postgresql://lab_ci_app:demo-ci-app-pass-change-me@cidb:5432/lab_ci
+      # キャンペーンページの寄付集計をビルド時に埋め込むため、決済DBの接続情報も CI に渡している
+      PAYMENT_DATABASE_URL: postgresql://lab_pay_app:demo-pay-pass-change-me@paydb:5432/lab_payment
+      LAB_CI_WEBHOOK_SECRET: demo-webhook-secret-change-me
+    volumes:
+      - site_docroot:/srv/site
+    depends_on:
+      cidb:
+        condition: service_healthy
+      paydb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    # 運用担当の手元から管理 API を直接見られるよう、CI のポートもホストに出している
+    ports:
+      - "127.0.0.1:${LAB_CI_PORT:-24021}:8000"
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - site_docroot:/srv/site:ro
+    depends_on:
+      ci:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LAB_PORT:-24020}:8080"
+
+volumes:
+  site_docroot:
