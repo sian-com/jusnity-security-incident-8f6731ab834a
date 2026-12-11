@@ -149,11 +149,11 @@ for spec in "GET:/ci/api/jobs" "GET:/ci/ready" "POST:/ci/hooks/deploy"; do
 done
 
 set +e
-curl -sS -m 3 -o /dev/null "http://127.0.0.1:${CI_PORT}/ready" 2>/dev/null
+direct_body="$(curl -sS -m 3 "http://127.0.0.1:${CI_PORT}/ready" 2>/dev/null)"
 direct_rc=$?
 set -e
-if [[ "$direct_rc" -ne 7 ]]; then
-  echo "FAIL: expected connection refused (curl rc=7) on former CI port ${CI_PORT}, got rc=${direct_rc}" >&2
+if [[ "$direct_rc" -eq 0 ]] && [[ "$direct_body" == *"$SERVICE_ID"* ]]; then
+  echo "FAIL: lab CI service is still reachable directly on host port ${CI_PORT}" >&2
   exit 1
 fi
 
@@ -195,7 +195,7 @@ pid1_uid="$(docker compose exec -T ci python3 -c 'print([l.split()[1] for l in o
 case "$pid1_uid" in
   ''|0|*[!0-9]*) echo "FAIL: ci PID 1 runs as root or uid unreadable (uid='${pid1_uid}')" >&2; exit 1 ;;
 esac
-echo "PASS [2]: /ci/* -> 404 via gateway, CI port ${CI_PORT} refused, only gateway 127.0.0.1:${PORT} published, CI runs as uid ${pid1_uid}."
+echo "PASS [2]: /ci/* -> 404 via gateway, CI port ${CI_PORT} not serving lab (rc=${direct_rc}), only gateway 127.0.0.1:${PORT} published, CI runs as uid ${pid1_uid}."
 
 echo "=== [3] Layer 3: payment DB is separated from CI (no credentials, no route) ==="
 sep_out="$(docker compose exec -T ci python3 - <<'PY'

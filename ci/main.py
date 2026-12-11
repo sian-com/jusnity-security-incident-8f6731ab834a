@@ -11,8 +11,10 @@ webhook の送信元との約束:
 
 修正点:
   - 層1: 署名を定数時間比較で検証し、署名なし・形式不正・鍵違い・改ざんは 401 で拒否する（秘密が空なら全て拒否）。
+  - 層2: 管理API（/api/jobs）はループバック（127.0.0.1 / ::1）からの参照のみ許可する。
   - 層3: 決済DBへの接続をやめた（寄付集計は CI の役割から外した）。
   - 層4: 受理・拒否の両方を ci_deploy_audit に記録する（本文・秘密・署名値は記録しない）。
+         本文は上限付きストリーミングで読み込み、受理時は一時配置→DB（履歴＋監査）同一トランザクション確定→公開差し替えの順で行う。
 """
 import hashlib
 import hmac
@@ -90,17 +92,61 @@ def validate(payload) -> tuple[str | None, dict[str, str] | None, str | None]:
     return site, files, None
 
 
-def write_files(site: str, files: dict[str, str]) -> list[str]:
+async def read_body_limited(request: Request, limit: int) -> tuple[bytes, bool]:
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        try:
+            if int(cl) > limit:
+                return b"", True
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            return b"".join(chunks)[:limit], True
+        chunks.append(chunk)
+    return b"".join(chunks), False
+
+
+def stage_files(site: str, files: dict[str, str]) -> list[tuple[str, str, Path]]:
     os.umask(0o022)
     dst = SITE_ROOT / site
     dst.mkdir(parents=True, exist_ok=True)
-    written = []
-    for name, content in sorted(files.items()):
-        fd, tmp = tempfile.mkstemp(dir=dst, prefix=".deploy-")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, dst / name)
+    staged: list[tuple[str, str, Path]] = []
+    try:
+        for name, content in sorted(files.items()):
+            fd, tmp = tempfile.mkstemp(dir=dst, prefix=".deploy-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                os.chmod(tmp, 0o644)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            staged.append((name, tmp, dst / name))
+    except Exception:
+        cleanup_staged_files(staged)
+        raise
+    return staged
+
+
+def cleanup_staged_files(staged: list[tuple[str, str, Path]]) -> None:
+    for _, tmp, _ in staged:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def commit_staged_files(staged: list[tuple[str, str, Path]]) -> list[str]:
+    written: list[str] = []
+    for name, tmp, target in staged:
+        os.replace(tmp, target)
         written.append(name)
     return written
 
@@ -115,13 +161,20 @@ def audit(source_addr: str, site: str | None, decision: str, reason: str,
         )
 
 
-def record_job(site: str, ref: str, file_count: int, source_addr: str) -> int:
-    with psycopg.connect(CI_DB) as conn:
+def record_deploy_and_audit(
+    site: str, ref: str, file_count: int, source_addr: str, body_sha256: str
+) -> int:
+    with psycopg.connect(CI_DB, connect_timeout=3) as conn:
         row = conn.execute(
             "INSERT INTO ci_jobs (site, ref, file_count, status, source_addr) "
             "VALUES (%s, %s, %s, 'deployed', %s) RETURNING job_id",
             (site, ref, file_count, source_addr),
         ).fetchone()
+        conn.execute(
+            "INSERT INTO ci_deploy_audit (source_addr, site, decision, reason, body_sha256, file_count) "
+            "VALUES (%s, %s, 'accepted', 'deployed', %s, %s)",
+            (source_addr, site, body_sha256, file_count),
+        )
     return row[0]
 
 
@@ -138,10 +191,10 @@ def ready():
 @app.post("/hooks/deploy")
 async def deploy(request: Request):
     source_addr = request.client.host if request.client else "unknown"
-    body = await request.body()
+    body, too_large = await read_body_limited(request, MAX_BODY)
     body_sha256 = hashlib.sha256(body).hexdigest()
 
-    if len(body) > MAX_BODY:
+    if too_large:
         audit(source_addr, None, "rejected_invalid", "payload_too_large", body_sha256, None)
         return JSONResponse({"detail": "payload_too_large"}, status_code=413)
 
@@ -160,15 +213,22 @@ async def deploy(request: Request):
         audit(source_addr, site, "rejected_invalid", err, body_sha256, None)
         return JSONResponse({"detail": err}, status_code=400)
 
-    written = write_files(site, files)
-    job_id = record_job(site, payload["ref"], len(written), source_addr)
-    audit(source_addr, site, "accepted", "deployed", body_sha256, len(written))
+    staged = stage_files(site, files)
+    try:
+        job_id = record_deploy_and_audit(site, payload["ref"], len(staged), source_addr, body_sha256)
+    except Exception:
+        cleanup_staged_files(staged)
+        raise
+    written = commit_staged_files(staged)
     return {"status": "deployed", "job_id": job_id, "site": site, "files": written}
 
 
 @app.get("/api/jobs")
-def list_jobs():
-    with psycopg.connect(CI_DB) as conn:
+def list_jobs(request: Request):
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1"):
+        return JSONResponse({"detail": "loopback_only"}, status_code=403)
+    with psycopg.connect(CI_DB, connect_timeout=3) as conn:
         rows = conn.execute(
             "SELECT job_id, site, ref, file_count, status, source_addr, created_at::text "
             "FROM ci_jobs ORDER BY job_id DESC LIMIT 50"

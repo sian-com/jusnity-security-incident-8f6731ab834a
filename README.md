@@ -52,7 +52,7 @@
 - **OS / シェル**：macOS / Linux（Windows の場合は WSL2）
 - **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降を推奨（`docker version --format '{{.Server.Version}}'` で確認）
 - **コマンド**：`curl`、`bash`、`python3`
-- **ポート変更**：環境変数 `LAB_PORT`（既定 `24020`）と `LAB_CI_PORT`（既定 `24021`、`main` のみ）で変えられます（`.env` ではなくシェルの環境変数で Compose とスクリプトの両方に渡してください）。
+- **ポート変更**：環境変数 `LAB_PORT`（既定 `24020`）と `LAB_CI_PORT`（既定 `24021`、`main` および `solution` の `verify_fixed.sh` で参照）で変えられます（`.env` ではなくシェルの環境変数で Compose とスクリプトの両方に渡してください）。
 
 ## 演習の手順
 
