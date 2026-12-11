@@ -1,4 +1,4 @@
-name: jusnity-lab-d169-main
+name: jusnity-lab-d169-solution
 
 services:
   cidb:
@@ -9,12 +9,15 @@ services:
       POSTGRES_PASSWORD: demo-ci-root-pass-change-me
     volumes:
       - ./db/ci_init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - ci_data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_ci"]
       interval: 2s
       timeout: 3s
       retries: 20
 
+  # 決済DBは専用の内部ネットワークだけに置き、CI・公開Webサーバーからは名前解決も到達もできない（層3）
   paydb:
     image: postgres:16-alpine
     environment:
@@ -23,6 +26,8 @@ services:
       POSTGRES_PASSWORD: demo-pay-root-pass-change-me
     volumes:
       - ./db/payment_init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - payment_data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_payment"]
       interval: 2s
@@ -33,24 +38,30 @@ services:
     build: ./ci
     environment:
       CI_DATABASE_URL: postgresql://lab_ci_app:demo-ci-app-pass-change-me@cidb:5432/lab_ci
-      # キャンペーンページの寄付集計をビルド時に埋め込むため、決済DBの接続情報も CI に渡している
-      PAYMENT_DATABASE_URL: postgresql://lab_pay_app:demo-pay-pass-change-me@paydb:5432/lab_payment
       LAB_CI_WEBHOOK_SECRET: demo-webhook-secret-change-me
     volumes:
       - site_docroot:/srv/site
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       cidb:
-        condition: service_healthy
-      paydb:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
       interval: 2s
       timeout: 3s
       retries: 30
-    # 運用担当の手元から管理 API を直接見られるよう、CI のポートもホストに出している
-    ports:
-      - "127.0.0.1:${LAB_CI_PORT:-24021}:8000"
+    # ホストへのポート公開はしない（層2）。gateway からの /ready と内部網の webhook だけが届く
+    expose:
+      - "8000"
+    networks:
+      - app_internal
+      - ci_data
 
   gateway:
     image: nginx:1.27-alpine
@@ -62,6 +73,18 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:${LAB_PORT:-24020}:8080"
+    networks:
+      - edge
+      - app_internal
+
+networks:
+  edge:
+  app_internal:
+    internal: true
+  ci_data:
+    internal: true
+  payment_data:
+    internal: true
 
 volumes:
   site_docroot:

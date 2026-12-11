@@ -1,4 +1,4 @@
-"""lab_ci: 教材用の最小 CI/CD デプロイ受け口（架空・演習専用）。
+"""lab_ci: 教材用の最小 CI/CD デプロイ受け口（架空・演習専用）— 修正版。
 
 Git ホスティング役からの webhook（POST /hooks/deploy）を受け取り、静的サイトの成果物を
 公開用ボリューム（/srv/site/<site>/）へ配置する。
@@ -9,10 +9,13 @@ webhook の送信元との約束:
   - 本文の形: {"repository": "...", "ref": "refs/heads/main", "site": "campaign" | "www",
               "files": {"<name>.html": "<content>", ...}}
 
-管理用 API:
-  - GET /api/jobs  … 直近のデプロイ履歴
-  - GET /ready     … 稼働確認
+修正点:
+  - 層1: 署名を定数時間比較で検証し、署名なし・形式不正・鍵違い・改ざんは 401 で拒否する（秘密が空なら全て拒否）。
+  - 層3: 決済DBへの接続をやめた（寄付集計は CI の役割から外した）。
+  - 層4: 受理・拒否の両方を ci_deploy_audit に記録する（本文・秘密・署名値は記録しない）。
 """
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -26,19 +29,19 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 SERVICE = "jusnity-ci-deploy-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 SITE_ROOT = Path(os.environ.get("LAB_SITE_ROOT", "/srv/site"))
 SEED_ROOT = Path(__file__).with_name("seed_site")
 ALLOWED_SITES = ("campaign", "www")
 FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(html|css|js|json|txt)$")
+SIG_RE = re.compile(r"^sha256=[0-9a-f]{64}$")
 MAX_BODY = 256 * 1024
 MAX_FILES = 20
 MAX_FILE_CHARS = 64 * 1024
 
 CI_DB = os.environ["CI_DATABASE_URL"]
-# キャンペーンページの寄付集計をビルド時に埋め込むため、決済DBの接続情報も受け取っている
-PAYMENT_DB = os.environ.get("PAYMENT_DATABASE_URL", "")
+WEBHOOK_SECRET = os.environ.get("LAB_CI_WEBHOOK_SECRET", "").encode()
 
 
 def seed_site() -> None:
@@ -59,6 +62,13 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def signature_ok(body: bytes, header: str | None) -> bool:
+    if not WEBHOOK_SECRET or not header or not SIG_RE.fullmatch(header):
+        return False
+    expected = "sha256=" + hmac.new(WEBHOOK_SECRET, body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header)
 
 
 def validate(payload) -> tuple[str | None, dict[str, str] | None, str | None]:
@@ -95,15 +105,14 @@ def write_files(site: str, files: dict[str, str]) -> list[str]:
     return written
 
 
-def build_campaign_totals() -> None:
-    """キャンペーンページ用の寄付集計（件数・合計額）を決済DBから読み、donation_total.json に書く。"""
-    if not PAYMENT_DB:
-        return
-    with psycopg.connect(PAYMENT_DB, connect_timeout=3) as conn:
-        donors, total = conn.execute(
-            "SELECT count(*), coalesce(sum(amount_jpy), 0) FROM donor_payments"
-        ).fetchone()
-    write_files("campaign", {"donation_total.json": json.dumps({"donors": donors, "total_jpy": int(total)})})
+def audit(source_addr: str, site: str | None, decision: str, reason: str,
+          body_sha256: str, file_count: int | None) -> None:
+    with psycopg.connect(CI_DB, connect_timeout=3) as conn:
+        conn.execute(
+            "INSERT INTO ci_deploy_audit (source_addr, site, decision, reason, body_sha256, file_count) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (source_addr, site, decision, reason, body_sha256, file_count),
+        )
 
 
 def record_job(site: str, ref: str, file_count: int, source_addr: str) -> int:
@@ -128,23 +137,32 @@ def ready():
 
 @app.post("/hooks/deploy")
 async def deploy(request: Request):
+    source_addr = request.client.host if request.client else "unknown"
     body = await request.body()
+    body_sha256 = hashlib.sha256(body).hexdigest()
+
     if len(body) > MAX_BODY:
+        audit(source_addr, None, "rejected_invalid", "payload_too_large", body_sha256, None)
         return JSONResponse({"detail": "payload_too_large"}, status_code=413)
+
+    if not signature_ok(body, request.headers.get("x-lab-signature-256")):
+        audit(source_addr, None, "rejected_signature", "invalid_signature", body_sha256, None)
+        return JSONResponse({"detail": "invalid_signature"}, status_code=401)
+
     try:
         payload = json.loads(body)
     except (ValueError, UnicodeDecodeError):
+        audit(source_addr, None, "rejected_invalid", "invalid_json", body_sha256, None)
         return JSONResponse({"detail": "invalid_json"}, status_code=400)
 
     site, files, err = validate(payload)
     if err:
+        audit(source_addr, site, "rejected_invalid", err, body_sha256, None)
         return JSONResponse({"detail": err}, status_code=400)
 
     written = write_files(site, files)
-    if site == "campaign":
-        build_campaign_totals()
-    source_addr = request.client.host if request.client else "unknown"
     job_id = record_job(site, payload["ref"], len(written), source_addr)
+    audit(source_addr, site, "accepted", "deployed", body_sha256, len(written))
     return {"status": "deployed", "job_id": job_id, "site": site, "files": written}
 
 
